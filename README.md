@@ -67,13 +67,41 @@ It is not packaged and has no installer.
 | `userspace/vcap/` | Capacity daemon: measures per-vCPU capacity and hands it to the kernel |
 | `userspace/lock/` | The user-level lock (header only) |
 | `userspace/reference-client/` | A microbenchmark that exercises the user-level lock and LRM |
+| `scripts/` | Build the kernel, switch between C-Spinlock and the PV baseline, and check the status |
 
 In the code, every identifier starts with `ivh_` and every run-time setting is a kernel
 sysctl named `kernel.ivh_*`.
 
 ## Setup
 
-### Kernel
+### Quick start (scripts)
+
+Inside the guest VM:
+
+```sh
+scripts/build-kernel.sh c-spinlock-build --install    # clone Linux v6.17, apply the patches, build and install
+# reboot the guest into 6.17.0-cspinlock+, then:
+sudo scripts/arm.sh full          # turn C-Spinlock on (LRM + LWH) with the evaluated settings
+sudo scripts/status.sh 10         # show the mode, the daemons, and migrations over 10 s
+sudo scripts/arm.sh pv            # switch to the PV-spinlock baseline
+```
+
+| Script | What it does |
+|---|---|
+| `scripts/build-kernel.sh [DIR] [--install]` | Clones Linux v6.17 into `DIR/linux` (default `./c-spinlock-build`), applies both patches, merges `kernel/ivh.config`, and builds. `--install` also installs the kernel and modules. `LINUX_SRC=` reuses a local v6.17 tree instead of cloning; `BASE_CONFIG=` starts from your own config instead of `defconfig`. |
+| `scripts/arm.sh full [TAU_US]` | Applies the evaluation's full configuration: the vitals calibration, LWH, and LRM. It starts the capacity daemon and the BPF selector (building them on first use; the selector needs the patched tree, `KSRC=`, default `./c-spinlock-build/linux`) and fills the selector's parameters. `TAU_US` is the waiter staleness threshold (default 150 us), converted to TSC cycles for this machine. Every setting is read back; the script stops at the first one that did not take. |
+| `scripts/arm.sh pv` | The paravirt-spinlock baseline: all mechanisms off, the selector and the capacity daemon stopped. |
+| `scripts/status.sh [SECONDS]` | Shows the current mode, the main LWH and LRM settings, whether the daemons run, the selector's parameters, the number of migrations (optionally counted over `SECONDS`), and how candidate destination vCPUs were accepted or rejected. |
+
+Needs: `git`, `gcc`, `make`, `flex`, `bison`, `libelf`, `pahole`, `clang`, `bpftool`, `python3`.
+LRM only migrates when the host actually takes CPU time from the guest's vCPUs, so on an
+idle host `status.sh` shows no migrations.
+
+### Manual setup
+
+The scripts automate the steps below.
+
+#### Kernel
 
 Base: upstream Linux **v6.17** (commit `e5f0a698b34ed76002dc5cff3804a61c80233a7a`).
 
@@ -100,7 +128,7 @@ The boot-time sysctl defaults leave the mechanisms off. They are switched on
 at run time through `kernel.ivh_*` (see the configuration list below and the
 comment on each sysctl in the patch).
 
-### User space
+#### User space
 
 <details>
 <summary>BPF selector</summary>
