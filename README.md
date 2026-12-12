@@ -1,38 +1,79 @@
-# C-Spinlock: code for the submitted evaluation
+# C-Spinlock
 
-This repository holds the research code of **C-Spinlock**, an in-guest queued
-spinlock for confidential VMs (evaluated on Intel TDX guests), in the state used
-for the evaluation of the submitted paper. It is research code. It is not
-packaged and has no install path.
+Spinlocks for **confidential virtual machines** (Intel TDX), implemented inside the guest.
 
-Code identifiers use the prefix `ivh_`. Runtime tunables are kernel sysctls
-named `kernel.ivh_*`.
+## The problem
+
+In a confidential VM the host is untrusted, so the guest gets no help from it: hardware
+spin detection (pause-loop exiting) is unavailable, and paravirtual hints about vCPU
+scheduling cannot be trusted. When the host deschedules a vCPU that holds a spinlock, or
+that is next in line for it, every other waiter keeps spinning on a lock that nobody can
+release or take. These are **lock-holder preemption (LHP)** and **lock-waiter preemption
+(LWP)**, and they waste CPU time the VM pays for.
+
+## What C-Spinlock does
+
+C-Spinlock keeps Linux's queued spinlock (qspinlock) and adds two mechanisms that work
+only from information the guest measures itself:
+
+1. **LRM, lock requester migration (prevents LHP/LWP).** When a thread is about to take a
+   lock on a vCPU that is likely to be preempted before it finishes, the kernel first moves
+   the thread to a healthier vCPU. The move happens before the thread joins the lock queue.
+2. **LWH, lock waiter handling (limits the damage when prevention fails).** Waiters halt
+   early instead of spinning behind a preempted holder or waiter. On release the lock can
+   skip over paused waiters, and a newcomer can take a free lock that no queued waiter is
+   ready to take.
+
+Both rely on **vitals**, cheap per-vCPU measurements taken from the guest's own TSC:
+
+- **capacity**: the share of time the vCPU actually runs;
+- **preemption detection**: gaps in the scheduler tick;
+- **heartbeats**: timestamps holders and waiters publish, so a stale one marks a paused thread.
+
+LRM uses two gates. **Gate 1** asks whether the vCPU's capacity is low. **Gate 2** asks
+whether the critical section (its shortest observed length, c_min) would still fit in the
+time the vCPU usually runs between preemptions. A BPF program then picks the destination
+vCPU with the most capacity.
+
+User-level locks get the same treatment through a small **user-level lock** (Algorithm 1
+in the paper). It spins, then sleeps when the holder's heartbeat goes stale, and asks the
+kernel to migrate the requester through a new system call (number 470).
 
 ```mermaid
 flowchart LR
-  subgraph guest["Guest kernel (Linux v6.17 + 0001/0002)"]
-    V["vitals<br/>TSC heartbeat, CS stamps,<br/>preemption detector"]
-    LWH["LWH<br/>lock waiter handling<br/>(paravirt qspinlock slow path)"]
-    LRM["LRM<br/>lock requester migration<br/>(pre-lock gates, sched BPF hooks)"]
-    V --> LWH
+  subgraph guest["Guest kernel (Linux v6.17 + patches)"]
+    V["vitals<br/>capacity, preemptions, heartbeats"]
+    LRM["LRM<br/>move requesters off dying vCPUs"]
+    LWH["LWH<br/>halt, skip and steal in the qspinlock slow path"]
     V --> LRM
+    V --> LWH
   end
-  BPF["BPF selector<br/>MY_ivh_atc"] -- "sched/ hooks:<br/>pick destination vCPU" --> LRM
-  VCAP["capacity daemon<br/>vcap"] -- "/proc/ivh_cap_write" --> LRM
-  ULK["user-level lock (Algorithm 1)<br/>ivh_adaptive_futex_lock.h"] -- "extended rseq +<br/>ivh_cs_enter (syscall 470)" --> LRM
+  SEL["BPF selector<br/>picks the destination vCPU"] --> LRM
+  CAP["capacity daemon<br/>per-vCPU capacity"] --> LRM
+  ULK["user-level lock<br/>Algorithm 1, syscall 470"] --> LRM
 ```
 
-| Component | Path | What it is |
-|---|---|---|
-| Guest kernel patch | `kernel/0001-ivh-guest-kernel.patch` | LWH (adaptive spinning and halting in the paravirt qspinlock slow path, holder/waiter detection, waiter skipping), LRM (pre-lock migration gates, `BPF_PROG_TYPE_SCHED` hooks derived from vSched), the vitals (TSC heartbeat, critical-section timing, TSC-based preemption detector), extended rseq ABI and `ivh_cs_enter` (x86_64 syscall 470), `/proc/ivh_cpu_stats` and `/proc/ivh_cap_write` |
-| libbpf/bpftool patch | `kernel/0002-libbpf-sched-section.patch` | `SEC("sched/...")` support in libbpf and bpftool (derived from vSched); applies on top of 0001 |
-| Kconfig fragment | `kernel/ivh.config` | options the code depends on and the values it was evaluated with |
-| BPF selector | `userspace/bpf/` | `MY_ivh_atc.bpf.c` (destination selection for LRM) and its loader `MY_ivh_atc.c` |
-| Capacity daemon | `userspace/vcap/` | modified vSched vCapacity: per-vCPU capacity from TSC gaps, written to the kernel |
-| User-level lock | `userspace/lock/ivh_adaptive_futex_lock.h` | header-only adaptive futex lock (spin, then sleep on a stale holder heartbeat) |
-| Reference client | `userspace/reference-client/NHextend-fin.c` | microbenchmark that uses the lock, registers the extended rseq area and calls `ivh_cs_enter` |
+This is the research code in the state used for the evaluation of the submitted paper.
+It is not packaged and has no installer.
 
-## Kernel
+## What is in this repository
+
+| Path | What it is |
+|---|---|
+| `kernel/0001-ivh-guest-kernel.patch` | The guest kernel: vitals, LRM, LWH, the scheduler BPF hooks, and the extended rseq area plus system call 470 |
+| `kernel/0002-libbpf-sched-section.patch` | libbpf/bpftool support for the scheduler BPF programs |
+| `kernel/ivh.config` | Kernel config options the code needs |
+| `userspace/bpf/` | BPF selector: chooses where LRM moves a thread |
+| `userspace/vcap/` | Capacity daemon: measures per-vCPU capacity and hands it to the kernel |
+| `userspace/lock/` | The user-level lock (header only) |
+| `userspace/reference-client/` | A microbenchmark that exercises the user-level lock and LRM |
+
+In the code, every identifier starts with `ivh_` and every run-time setting is a kernel
+sysctl named `kernel.ivh_*`.
+
+## Setup
+
+### Kernel
 
 Base: upstream Linux **v6.17** (commit `e5f0a698b34ed76002dc5cff3804a61c80233a7a`).
 
@@ -59,7 +100,7 @@ The boot-time sysctl defaults leave the mechanisms off. They are switched on
 at run time through `kernel.ivh_*` (see the configuration list below and the
 comment on each sysctl in the patch).
 
-## User space
+### User space
 
 <details>
 <summary>BPF selector</summary>
