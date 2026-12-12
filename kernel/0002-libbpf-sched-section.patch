@@ -1,0 +1,159 @@
+Subject: [PATCH 2/2] libbpf, bpftool: support the "sched/" BPF program section
+
+Teaches libbpf (tools/lib/bpf) and bpftool about BPF_PROG_TYPE_SCHED /
+BPF_SCHED so that SEC("sched/<hook>") programs auto-attach via BTF.
+Required to build and load the userspace migration selector. Derived
+from the vSched project. Applies on top of patch 1 (uses its uapi enums).
+
+---
+--- a/tools/lib/bpf/libbpf.c
++++ b/tools/lib/bpf/libbpf.c
+@@ -136,6 +136,8 @@
+ 	[BPF_NETKIT_PEER]		= "netkit_peer",
+ 	[BPF_TRACE_KPROBE_SESSION]	= "trace_kprobe_session",
+ 	[BPF_TRACE_UPROBE_SESSION]	= "trace_uprobe_session",
++	/* vsched: attach type name for BPF_PROG_TYPE_SCHED */
++	[BPF_SCHED]			= "sched",
+ };
+ 
+ static const char * const link_type_name[] = {
+@@ -227,6 +229,8 @@
+ 	[BPF_PROG_TYPE_SK_LOOKUP]		= "sk_lookup",
+ 	[BPF_PROG_TYPE_SYSCALL]			= "syscall",
+ 	[BPF_PROG_TYPE_NETFILTER]		= "netfilter",
++	/* vsched: CFS scheduler BPF hook program type */
++	[BPF_PROG_TYPE_SCHED]			= "sched",
+ };
+ 
+ static int __base_pr(enum libbpf_print_level level, const char *format,
+@@ -3443,7 +3447,9 @@
+ static bool prog_needs_vmlinux_btf(struct bpf_program *prog)
+ {
+ 	if (prog->type == BPF_PROG_TYPE_STRUCT_OPS ||
+-	    prog->type == BPF_PROG_TYPE_LSM)
++	    prog->type == BPF_PROG_TYPE_LSM ||
++	    /* vsched: SCHED programs use vmlinux BTF to resolve bpf_sched_ hooks */
++	    prog->type == BPF_PROG_TYPE_SCHED)
+ 		return true;
+ 
+ 	/* BPF_PROG_TYPE_TRACING programs which do not attach to other programs
+@@ -9508,6 +9514,8 @@
+ static int attach_uprobe_multi(const struct bpf_program *prog, long cookie, struct bpf_link **link);
+ static int attach_lsm(const struct bpf_program *prog, long cookie, struct bpf_link **link);
+ static int attach_iter(const struct bpf_program *prog, long cookie, struct bpf_link **link);
++/* vsched: forward declaration for SEC("sched/") auto-attach */
++static int attach_sched(const struct bpf_program *prog, long cookie, struct bpf_link **link);
+ 
+ static const struct bpf_sec_def section_defs[] = {
+ 	SEC_DEF("socket",		SOCKET_FILTER, 0, SEC_NONE),
+@@ -9558,6 +9566,8 @@
+ 	SEC_DEF("lsm+",			LSM, BPF_LSM_MAC, SEC_ATTACH_BTF, attach_lsm),
+ 	SEC_DEF("lsm.s+",		LSM, BPF_LSM_MAC, SEC_ATTACH_BTF | SEC_SLEEPABLE, attach_lsm),
+ 	SEC_DEF("lsm_cgroup+",		LSM, BPF_LSM_CGROUP, SEC_ATTACH_BTF),
++	/* vsched: SEC("sched/<hookname>") maps to BPF_PROG_TYPE_SCHED with BPF_SCHED attach */
++	SEC_DEF("sched+",		SCHED, BPF_SCHED, SEC_ATTACH_BTF, attach_sched),
+ 	SEC_DEF("iter+",		TRACING, BPF_TRACE_ITER, SEC_ATTACH_BTF, attach_iter),
+ 	SEC_DEF("iter.s+",		TRACING, BPF_TRACE_ITER, SEC_ATTACH_BTF | SEC_SLEEPABLE, attach_iter),
+ 	SEC_DEF("syscall",		SYSCALL, 0, SEC_SLEEPABLE),
+@@ -9983,6 +9993,8 @@
+ #define BTF_TRACE_PREFIX "btf_trace_"
+ #define BTF_LSM_PREFIX "bpf_lsm_"
+ #define BTF_ITER_PREFIX "bpf_iter_"
++/* vsched: scheduler BPF hook functions are named bpf_sched_<hookname> in vmlinux BTF */
++#define BTF_SCHED_PREFIX "bpf_sched_"
+ #define BTF_MAX_NAME_SIZE 128
+ 
+ void btf_get_kernel_prefix_kind(enum bpf_attach_type attach_type,
+@@ -10002,6 +10014,11 @@
+ 		*prefix = BTF_ITER_PREFIX;
+ 		*kind = BTF_KIND_FUNC;
+ 		break;
++	/* vsched: CFS hook trampoline stubs are named bpf_sched_<hookname> in vmlinux */
++	case BPF_SCHED:
++		*prefix = BTF_SCHED_PREFIX;
++		*kind = BTF_KIND_FUNC;
++		break;
+ 	default:
+ 		*prefix = "";
+ 		*kind = BTF_KIND_FUNC;
+@@ -12797,6 +12814,18 @@
+ 	return libbpf_get_error(*link);
+ }
+ 
++/* vsched: attach a BPF_PROG_TYPE_SCHED program via BTF trampoline */
++struct bpf_link *bpf_program__attach_sched(const struct bpf_program *prog)
++{
++	return bpf_program__attach_btf_id(prog, NULL);
++}
++
++static int attach_sched(const struct bpf_program *prog, long cookie, struct bpf_link **link)
++{
++	*link = bpf_program__attach_sched(prog);
++	return libbpf_get_error(*link);
++}
++
+ static struct bpf_link *
+ bpf_program_attach_fd(const struct bpf_program *prog,
+ 		      int target_fd, const char *target_name,
+--- a/tools/lib/bpf/libbpf.h
++++ b/tools/lib/bpf/libbpf.h
+@@ -822,6 +822,9 @@
+ 
+ LIBBPF_API struct bpf_link *
+ bpf_program__attach_lsm(const struct bpf_program *prog);
++/* vsched: attach a BPF_PROG_TYPE_SCHED program (SEC("sched/<hookname>")) */
++LIBBPF_API struct bpf_link *
++bpf_program__attach_sched(const struct bpf_program *prog);
+ LIBBPF_API struct bpf_link *
+ bpf_program__attach_cgroup(const struct bpf_program *prog, int cgroup_fd);
+ LIBBPF_API struct bpf_link *
+--- a/tools/lib/bpf/libbpf.map
++++ b/tools/lib/bpf/libbpf.map
+@@ -155,6 +155,7 @@
+ 		bpf_prog_attach_opts;
+ 		bpf_program__attach_cgroup;
+ 		bpf_program__attach_lsm;
++		bpf_program__attach_sched;
+ 		bpf_program__set_attach_target;
+ } LIBBPF_0.0.7;
+ 
+--- a/tools/lib/bpf/libbpf_probes.c
++++ b/tools/lib/bpf/libbpf_probes.c
+@@ -143,6 +143,17 @@
+ 		exp_err = -EINVAL;
+ 		exp_msg = "attach_btf_id 1 is not a function";
+ 		break;
++	/* vsched: BPF_PROG_TYPE_SCHED also uses attach_btf_id + expected_attach_type */
++	case BPF_PROG_TYPE_SCHED:
++		opts.log_buf = buf;
++		opts.log_size = sizeof(buf);
++		opts.log_level = 1;
++		opts.expected_attach_type = BPF_SCHED;
++		opts.attach_btf_id = 1;
++
++		exp_err = -EINVAL;
++		exp_msg = "attach_btf_id 1 is not a function";
++		break;
+ 	case BPF_PROG_TYPE_EXT:
+ 		opts.log_buf = buf;
+ 		opts.log_size = sizeof(buf);
+@@ -434,6 +445,8 @@
+ 	case BPF_PROG_TYPE_TRACING:
+ 	case BPF_PROG_TYPE_EXT:
+ 	case BPF_PROG_TYPE_LSM:
++	/* vsched: SCHED can't be probed with a simple helper call */
++	case BPF_PROG_TYPE_SCHED:
+ 	case BPF_PROG_TYPE_STRUCT_OPS:
+ 		return -EOPNOTSUPP;
+ 	default:
+--- a/tools/bpf/bpftool/common.c
++++ b/tools/bpf/bpftool/common.c
+@@ -1191,6 +1191,8 @@
+ 	case BPF_MODIFY_RETURN:			return "mod_ret";
+ 	case BPF_SK_REUSEPORT_SELECT:		return "sk_skb_reuseport_select";
+ 	case BPF_SK_REUSEPORT_SELECT_OR_MIGRATE:	return "sk_skb_reuseport_select_or_migrate";
++	/* vsched: attach type string for CFS scheduler hooks */
++	case BPF_SCHED:				return "sched";
+ 	default:	return libbpf_bpf_attach_type_str(t);
+ 	}
+ }

@@ -1,0 +1,8 @@
+vcap -- vCPU capacity prober
+
+This directory contains a modified copy of vCapacity from the vSched project
+(https://github.com/vSched/vsched_main), which is licensed under the Apache
+License, Version 2.0. The full licence text is in LICENSE.
+
+The modifications (TSC-gap steal measurement and publication to the patched
+guest kernel's /proc/ivh_cap_write) are described at the top of main.cpp.
